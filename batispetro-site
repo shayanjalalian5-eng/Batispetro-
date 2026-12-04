@@ -1,0 +1,710 @@
+import { useState } from "react";
+import { createFileRoute, useNavigate } from "@tanstack/react-router";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useServerFn } from "@tanstack/react-start";
+import {
+  ArrowLeft,
+  Calculator,
+  Check,
+  GraduationCap,
+  PenLine,
+  Timer,
+  UserPlus,
+  X,
+} from "lucide-react";
+import { toast } from "sonner";
+
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { ChangePasswordDialog } from "@/components/ChangePasswordDialog";
+import { AnswerSolution } from "@/components/AnswerSolution";
+import { MadMinute } from "@/components/MadMinute";
+import { SiteShell } from "@/components/SiteShell";
+import {
+  GUEST_QUESTIONS,
+  percent,
+  studentNameProblem,
+  type GradedQuiz,
+  type Subject,
+} from "@/lib/quiz-data";
+import { formatMinutes } from "@/lib/mad-minute";
+import {
+  createStudentAccount,
+  getQuizQuestions,
+  getStudentHistory,
+  gradeGuest,
+  studentLogin,
+  submitQuiz,
+} from "@/lib/quiz.functions";
+import { LOCKED_MESSAGE } from "@/lib/staff-auth";
+import { setStaffSession } from "@/lib/staff-session";
+import { newPasswordProblem } from "@/lib/student-password";
+import { cn } from "@/lib/utils";
+
+export const Route = createFileRoute("/")({
+  head: () => ({
+    meta: [
+      { title: "Grade 6 Assessment — English & Math quizzes" },
+      {
+        name: "description",
+        content:
+          "Create your account or sign in, then take the Grade 6 English, Math or Mad Minute quiz. Results are saved for your teacher.",
+      },
+      { property: "og:title", content: "Grade 6 Assessment — English & Math quizzes" },
+      {
+        property: "og:description",
+        content:
+          "Create your account or sign in, then take the Grade 6 English, Math or Mad Minute quiz. Results are saved for your teacher.",
+      },
+      { property: "og:type", content: "website" },
+      { name: "twitter:card", content: "summary_large_image" },
+    ],
+  }),
+  component: StudentApp,
+});
+
+type View = "home" | "subjects" | "quiz" | "result" | "mad";
+
+function StudentApp() {
+  const [view, setView] = useState<View>("home");
+  const [student, setStudent] = useState("");
+  const [password, setPassword] = useState("");
+  const [isDefault, setIsDefault] = useState(false);
+  const [guest, setGuest] = useState(false);
+  const [subject, setSubject] = useState<Subject>("English");
+  const [result, setResult] = useState<GradedQuiz | null>(null);
+  const [changing, setChanging] = useState(false);
+
+  const signOut = () => {
+    setPassword("");
+    setChanging(false);
+    if (guest) {
+      setGuest(false);
+      setStudent("");
+    }
+    setView("home");
+  };
+
+  return (
+    <SiteShell
+      student={view !== "home" ? { name: student, guest } : null}
+      onChangePassword={() => setChanging(true)}
+      onStudentSignOut={signOut}
+    >
+      {view === "home" && (
+        <Home
+          student={student}
+          setStudent={setStudent}
+          onGuest={() => {
+            setGuest(true);
+            setStudent("Guest");
+            setView("subjects");
+          }}
+          onSignedIn={(pw, usesDefault) => {
+            setGuest(false);
+            setPassword(pw);
+            setIsDefault(usesDefault);
+            setView("subjects");
+          }}
+        />
+      )}
+      {view === "subjects" && (
+        <Subjects
+          student={student}
+          password={password}
+          isDefault={isDefault}
+          guest={guest}
+          onChangePassword={() => setChanging(true)}
+          onStart={(s) => {
+            setSubject(s);
+            setView("quiz");
+          }}
+          onMadMinute={() => setView("mad")}
+        />
+      )}
+      {view === "mad" && (
+        <MadMinute
+          student={student}
+          password={password}
+          guest={guest}
+          onBack={() => setView("subjects")}
+        />
+      )}
+      {view === "quiz" && (
+        <Quiz
+          student={student}
+          password={password}
+          guest={guest}
+          subject={subject}
+          onBack={() => setView("subjects")}
+          onDone={(r) => {
+            setResult(r);
+            setView("result");
+          }}
+        />
+      )}
+      {view === "result" && result && (
+        <Result result={result} subject={subject} onBack={() => setView("subjects")} />
+      )}
+      <ChangePasswordDialog
+        open={changing}
+        onOpenChange={setChanging}
+        student={student}
+        currentPassword={password}
+        onChanged={(pw) => {
+          setPassword(pw);
+          setIsDefault(false);
+        }}
+      />
+    </SiteShell>
+  );
+}
+
+function Home({
+  student,
+  setStudent,
+  onSignedIn,
+  onGuest,
+}: {
+  student: string;
+  setStudent: (s: string) => void;
+  onGuest: () => void;
+  onSignedIn: (password: string, isDefault: boolean) => void;
+}) {
+  const [mode, setMode] = useState<"signin" | "create">("signin");
+  const [pw, setPw] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [problem, setProblem] = useState<string | null>(null);
+  const navigate = useNavigate();
+  const login = useServerFn(studentLogin);
+  const create = useServerFn(createStudentAccount);
+
+  const signIn = useMutation({
+    mutationFn: () => login({ data: { student, password: pw } }),
+    onSuccess: (r) => {
+      if (r.ok && r.role === "admin") {
+        setStaffSession({ password: pw, role: "admin" });
+        setPw("");
+        navigate({ to: "/teacher" });
+      } else if (r.ok) {
+        setStudent(r.student);
+        onSignedIn(pw, r.isDefault);
+        setPw("");
+      } else if (r.reason === "locked") {
+        setProblem(LOCKED_MESSAGE);
+      } else setProblem("Incorrect password. Try again.");
+    },
+    onError: () => toast.error("Could not sign in. Please try again."),
+  });
+
+  const createAccount = useMutation({
+    mutationFn: () => create({ data: { student, newPassword: pw } }),
+    onSuccess: (r) => {
+      if (!r.ok) {
+        setProblem(r.error);
+        return;
+      }
+      toast.success(`Account created. Welcome, ${r.student}!`);
+      setStudent(r.student);
+      onSignedIn(pw, false);
+      setPw("");
+      setConfirm("");
+    },
+    onError: () => toast.error("Could not create your account. Please try again."),
+  });
+
+  const switchMode = (next: "signin" | "create") => {
+    setMode(next);
+    setProblem(null);
+    setPw("");
+    setConfirm("");
+  };
+
+  const busy = signIn.isPending || createAccount.isPending;
+
+  return (
+    <div className="animate-rise space-y-6">
+      <div className="px-1">
+        <h1 className="text-3xl font-extrabold sm:text-4xl">
+          <span className="highlight">Login first</span> — or if you are just looking, continue as
+          guest
+        </h1>
+        <p className="mt-2 text-muted-foreground">
+          Teacher? Use the key in the top-left corner. Your account circle is in the top-right
+          corner.
+        </p>
+      </div>
+      <section className="paper p-6">
+        <div className="flex items-center gap-2 text-primary">
+          {mode === "signin" ? (
+            <GraduationCap className="size-5" />
+          ) : (
+            <UserPlus className="size-5" />
+          )}
+          <h2 className="text-xl font-bold text-foreground">
+            {mode === "signin" ? "Student sign in" : "Create account"}
+          </h2>
+        </div>
+        <div
+          className="mt-4 grid grid-cols-2 gap-1 rounded-xl bg-muted p-1"
+          role="tablist"
+          aria-label="Sign in or create account"
+        >
+          {(["signin", "create"] as const).map((m) => (
+            <button
+              key={m}
+              type="button"
+              role="tab"
+              aria-selected={mode === m}
+              onClick={() => switchMode(m)}
+              className={cn(
+                "cursor-pointer rounded-lg px-3 py-2 text-sm font-bold transition-colors",
+                mode === m
+                  ? "bg-card text-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              {m === "signin" ? "Sign in" : "Create account"}
+            </button>
+          ))}
+        </div>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            setProblem(null);
+            const nameProblem = studentNameProblem(student);
+            if (nameProblem) {
+              setProblem(nameProblem);
+              return;
+            }
+            if (!pw) {
+              setProblem("Please enter your password.");
+              return;
+            }
+            if (mode === "signin") {
+              signIn.mutate();
+              return;
+            }
+            const pwProblem = newPasswordProblem(pw);
+            if (pwProblem) {
+              setProblem(pwProblem);
+              return;
+            }
+            if (pw !== confirm) {
+              setProblem("The two passwords don’t match.");
+              return;
+            }
+            createAccount.mutate();
+          }}
+        >
+          <Label htmlFor="student" className="mt-5 block font-semibold">
+            First name
+          </Label>
+          <Input
+            id="student"
+            autoComplete={mode === "signin" ? "username" : "given-name"}
+            placeholder="Type your first name…"
+            value={student}
+            onChange={(e) => {
+              setStudent(e.target.value);
+              setProblem(null);
+            }}
+            className="mt-2 h-12 rounded-xl bg-card text-base"
+          />
+          <Label htmlFor="student-pw" className="mt-4 block font-semibold">
+            {mode === "signin" ? "Password" : "Choose a password"}
+          </Label>
+          <Input
+            id="student-pw"
+            type="password"
+            autoComplete={mode === "signin" ? "current-password" : "new-password"}
+            placeholder={mode === "signin" ? "Enter your password" : "At least 4 characters"}
+            value={pw}
+            onChange={(e) => {
+              setPw(e.target.value);
+              setProblem(null);
+            }}
+            className="mt-2 h-12 rounded-xl bg-card text-base"
+          />
+          {mode === "create" && (
+            <>
+              <Label htmlFor="student-pw2" className="mt-4 block font-semibold">
+                Type the password again
+              </Label>
+              <Input
+                id="student-pw2"
+                type="password"
+                autoComplete="new-password"
+                placeholder="Same password again"
+                value={confirm}
+                onChange={(e) => {
+                  setConfirm(e.target.value);
+                  setProblem(null);
+                }}
+                className="mt-2 h-12 rounded-xl bg-card text-base"
+              />
+            </>
+          )}
+          {problem && (
+            <p className="mt-2 text-sm font-semibold text-destructive" role="alert">
+              {problem}
+            </p>
+          )}
+          <p className="mt-2 text-xs text-muted-foreground">
+            {mode === "signin"
+              ? "No account yet? Sign in with 0000, or choose “Create account” above to pick your own password."
+              : "Use your first name only. Remember your password — your teacher can reset it if you forget."}
+          </p>
+          <Button
+            type="submit"
+            variant="hero"
+            size="xl"
+            className="mt-5 w-full sm:w-auto"
+            disabled={busy}
+          >
+            {mode === "signin"
+              ? signIn.isPending
+                ? "Checking…"
+                : "Sign in"
+              : createAccount.isPending
+                ? "Creating…"
+                : "Create account"}
+          </Button>
+        </form>
+      </section>
+      <section className="paper flex flex-wrap items-center justify-between gap-3 p-5">
+        <p className="text-sm font-semibold">
+          Just looking? Try {GUEST_QUESTIONS} questions from each test and play Mad Minute. Nothing
+          is saved.
+        </p>
+        <Button variant="outline" size="xl" onClick={onGuest}>
+          Continue as guest
+        </Button>
+      </section>
+    </div>
+  );
+}
+
+function Subjects({
+  student,
+  password,
+  isDefault,
+  guest,
+  onChangePassword,
+  onStart,
+  onMadMinute,
+}: {
+  student: string;
+  password: string;
+  isDefault: boolean;
+  guest: boolean;
+  onChangePassword: () => void;
+  onStart: (s: Subject) => void;
+  onMadMinute: () => void;
+}) {
+  const fetchHistory = useServerFn(getStudentHistory);
+  const history = useQuery({
+    queryKey: ["history", student],
+    queryFn: () => fetchHistory({ data: { student, password } }),
+    enabled: !guest,
+  });
+
+  const cards: { subject: Subject; title: string; blurb: string; Icon: typeof PenLine }[] = [
+    { subject: "English", title: "English", blurb: "Reading, grammar, vocabulary", Icon: PenLine },
+    {
+      subject: "Math",
+      title: "Mathematics",
+      blurb: "Multiplication, fractions, patterns",
+      Icon: Calculator,
+    },
+  ];
+
+  return (
+    <div className="animate-rise space-y-6">
+      {guest && (
+        <div className="paper border-accent p-4">
+          <p className="text-sm font-semibold">
+            You’re a guest: {GUEST_QUESTIONS} questions per test, and nothing you do is saved.
+          </p>
+        </div>
+      )}
+      {isDefault && !guest && (
+        <div className="paper flex flex-wrap items-center justify-between gap-3 border-accent p-4">
+          <p className="text-sm font-semibold">
+            You’re still using the starting password 0000. Make it your own!
+          </p>
+          <Button variant="highlight" size="sm" onClick={onChangePassword}>
+            Change it now
+          </Button>
+        </div>
+      )}
+      <div className="px-1">
+        <h1 className="text-3xl font-extrabold">Welcome, {student}!</h1>
+        <p className="mt-1 text-muted-foreground">
+          Choose a subject. Your answers are checked when you submit.
+        </p>
+      </div>
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        {cards.map(({ subject, title, blurb, Icon }) => (
+          <button
+            key={subject}
+            onClick={() => onStart(subject)}
+            className="paper group cursor-pointer p-6 text-left transition-all hover:-translate-y-1 hover:shadow-lift"
+          >
+            <span className="flex size-12 items-center justify-center rounded-xl bg-secondary text-primary transition-colors group-hover:bg-accent group-hover:text-accent-foreground">
+              <Icon className="size-6" />
+            </span>
+            <h2 className="mt-4 text-xl font-bold">{title}</h2>
+            <p className="text-sm text-muted-foreground">
+              {blurb} •{" "}
+              {guest ? `${GUEST_QUESTIONS} questions` : "teacher's questions"}
+            </p>
+            <span className="mt-4 inline-block font-bold text-primary">Start {title} quiz →</span>
+          </button>
+        ))}
+        <button
+          onClick={onMadMinute}
+          className="paper group cursor-pointer p-6 text-left transition-all hover:-translate-y-1 hover:shadow-lift"
+        >
+          <span className="flex size-12 items-center justify-center rounded-xl bg-secondary text-primary transition-colors group-hover:bg-accent group-hover:text-accent-foreground">
+            <Timer className="size-6" />
+          </span>
+          <h2 className="mt-4 text-xl font-bold">Mad Minute</h2>
+          <p className="text-sm text-muted-foreground">Timed multiplication facts 1–12</p>
+          <span className="mt-4 inline-block font-bold text-primary">Start Mad Minute →</span>
+        </button>
+      </div>
+      {!guest && (
+        <section className="paper p-6">
+          <h2 className="text-lg font-bold">Your previous results</h2>
+          {history.isLoading ? (
+            <p className="mt-2 text-sm text-muted-foreground">Loading…</p>
+          ) : history.data && history.data.length > 0 ? (
+            <ul className="mt-3 divide-y divide-border">
+              {history.data.map((r) => (
+                <li key={r.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                  <span className="flex items-center gap-2">
+                    <span className="rounded-full bg-secondary px-2.5 py-0.5 text-xs font-bold text-secondary-foreground">
+                      {r.subject}
+                      {r.time_limit_seconds ? ` • ${formatMinutes(r.time_limit_seconds)}` : ""}
+                    </span>
+                    <strong>
+                      {r.score}/{r.total}
+                    </strong>
+                    <span className="text-sm text-muted-foreground">
+                      ({percent(r.score, r.total)}%)
+                    </span>
+                  </span>
+                  <span className="text-sm text-muted-foreground">
+                    {new Date(r.created_at).toLocaleString()}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="mt-2 text-sm text-muted-foreground">No quizzes completed yet.</p>
+          )}
+        </section>
+      )}
+    </div>
+  );
+}
+
+function Quiz({
+  student,
+  password,
+  guest,
+  subject,
+  onBack,
+  onDone,
+}: {
+  student: string;
+  password: string;
+  guest: boolean;
+  subject: Subject;
+  onBack: () => void;
+  onDone: (r: GradedQuiz) => void;
+}) {
+  const fetchQuestions = useServerFn(getQuizQuestions);
+  const questions = useQuery({
+    queryKey: ["quiz-questions", subject, guest],
+    queryFn: () => fetchQuestions({ data: { subject, guest } }),
+    staleTime: 0,
+  });
+  const qs = questions.data ?? [];
+  const [picked, setChosen] = useState<number[]>([]);
+  const chosen = qs.map((_, i) => picked[i] ?? -1);
+  const answered = chosen.filter((c) => c >= 0).length;
+  const queryClient = useQueryClient();
+  const submit = useServerFn(submitQuiz);
+  const guestGrade = useServerFn(gradeGuest);
+  const mutation = useMutation({
+    mutationFn: () =>
+      guest
+        ? guestGrade({ data: { subject, chosen } })
+        : submit({ data: { student, password, subject, chosen } }),
+    onSuccess: (r) => {
+      if (!guest) queryClient.invalidateQueries({ queryKey: ["history", student] });
+      window.scrollTo({ top: 0 });
+      onDone(r);
+    },
+    onError: (e) => toast.error(e instanceof Error ? e.message : "Could not save your answers."),
+  });
+
+  return (
+    <div className="animate-rise space-y-5">
+      <Button variant="ghost" onClick={onBack} className="-ml-2">
+        <ArrowLeft /> Back to subjects
+      </Button>
+      <div className="sticky top-0 z-10 -mx-4 bg-background/90 px-5 py-3 backdrop-blur sm:mx-0 sm:rounded-xl">
+        <div className="flex items-baseline justify-between gap-3">
+          <h1 className="text-2xl font-extrabold">
+            {subject === "Math" ? "Mathematics" : "English"} Assessment
+          </h1>
+          <span className="text-sm font-semibold text-muted-foreground">
+            {answered}/{qs.length} answered
+          </span>
+        </div>
+        <div className="mt-2 h-2 overflow-hidden rounded-full bg-secondary">
+          <div
+            className="h-full rounded-full bg-primary transition-all duration-300"
+            style={{ width: `${qs.length ? (answered / qs.length) * 100 : 0}%` }}
+          />
+        </div>
+      </div>
+      {questions.isLoading && <p className="paper p-5 text-muted-foreground">Loading questions…</p>}
+      {questions.isError && <p className="paper p-5 text-destructive">Could not load the questions. Go back and try again.</p>}
+      {questions.isSuccess && qs.length === 0 && (
+        <p className="paper p-5 text-muted-foreground">Your teacher hasn’t added any questions to this test yet.</p>
+      )}
+      {qs.length > 0 && (
+      <form
+        className="space-y-4"
+        onSubmit={(e) => {
+          e.preventDefault();
+          const missing = chosen.findIndex((c) => c < 0);
+          if (missing >= 0) {
+            toast.error(`Please answer question ${missing + 1}.`);
+            document
+              .getElementById(`q-${missing}`)
+              ?.scrollIntoView({ behavior: "smooth", block: "center" });
+            return;
+          }
+          mutation.mutate();
+        }}
+      >
+        {qs.map((q, i) => (
+          <fieldset key={q.id} id={`q-${i}`} className="paper p-5 sm:p-6">
+            <legend className="sr-only">Question {i + 1}</legend>
+            <p className="font-bold">
+              <span className="mr-2 font-display text-primary">{i + 1}.</span>
+              {q.q}
+            </p>
+            <div className="mt-3 grid gap-2 sm:grid-cols-2">
+              {q.o.map((o, j) => {
+                const selected = chosen[i] === j;
+                return (
+                  <label
+                    key={j}
+                    className={cn(
+                      "flex cursor-pointer items-start gap-3 rounded-xl border-2 px-4 py-3 transition-colors",
+                      selected
+                        ? "border-primary bg-secondary"
+                        : "border-border bg-card hover:border-input",
+                    )}
+                  >
+                    <input
+                      type="radio"
+                      name={`q${i}`}
+                      value={j}
+                      checked={selected}
+                      onChange={() => setChosen(chosen.map((c, k) => (k === i ? j : c)))}
+                      className="mt-1 size-4 accent-primary"
+                    />
+                    <span>{o}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </fieldset>
+        ))}
+        <Button
+          type="submit"
+          variant="hero"
+          size="xl"
+          className="w-full sm:w-auto"
+          disabled={mutation.isPending}
+        >
+          {mutation.isPending ? "Saving…" : "Submit answers"}
+        </Button>
+      </form>
+      )}
+    </div>
+  );
+}
+
+function Result({
+  result,
+  subject,
+  onBack,
+}: {
+  result: GradedQuiz;
+  subject: Subject;
+  onBack: () => void;
+}) {
+  const pct = percent(result.score, result.total);
+  return (
+    <div className="animate-rise space-y-5">
+      <section className="paper ruled overflow-hidden p-6 sm:p-8">
+        <p className="text-sm font-bold uppercase tracking-wider text-success">
+          Quiz submitted & saved
+        </p>
+        <h1 className="mt-1 text-2xl font-extrabold">
+          {subject === "Math" ? "Mathematics" : "English"}
+        </h1>
+        <p className="mt-4 font-display text-6xl font-extrabold text-primary">
+          {result.score}
+          <span className="text-3xl text-muted-foreground">/{result.total}</span>
+        </p>
+        <p className="mt-1 text-lg font-semibold">
+          <span className="highlight">{pct}%</span>
+        </p>
+        <p className="mt-3 text-sm text-muted-foreground">Your teacher can now see this result.</p>
+      </section>
+      <h2 className="px-1 text-xl font-bold">Review answers</h2>
+      <div className="space-y-3">
+        {result.answers.map((a, i) => (
+          <div
+            key={i}
+            className={cn(
+              "rounded-xl border p-4",
+              a.isCorrect
+                ? "border-success/30 bg-success-soft"
+                : "border-destructive/30 bg-destructive-soft",
+            )}
+          >
+            <p className="font-bold">
+              {i + 1}. {a.question}
+            </p>
+            <p className="mt-1 text-sm">Your answer: {a.chosen}</p>
+            <p className="text-sm">Correct answer: {a.correct}</p>
+            <p
+              className={cn(
+                "mt-1 flex items-center gap-1 text-sm font-bold",
+                a.isCorrect ? "text-success" : "text-destructive",
+              )}
+            >
+              {a.isCorrect ? <Check className="size-4" /> : <X className="size-4" />}
+              {a.isCorrect ? "Correct" : "Try again"}
+            </p>
+            <AnswerSolution steps={a.isCorrect ? [] : (result.solutions?.[i] ?? [])} />
+          </div>
+        ))}
+      </div>
+      <Button variant="hero" size="xl" onClick={onBack}>
+        Back to subjects
+      </Button>
+    </div>
+  );
+}
